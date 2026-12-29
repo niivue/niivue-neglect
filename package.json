@@ -1,5 +1,5 @@
 {
-  "name": "niivue-brainchop",
+  "name": "niivue-neglect",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -9,9 +9,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@niivue/niivue":"^0.43.3"
+    "@niivue/niivue": "1.0.0-rc.368"
   },
   "devDependencies": {
-    "vite": "^5.2.0"
+    "vite": "^8.4.6"
   }
 }

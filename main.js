@@ -1,4 +1,19 @@
-import { Niivue } from '@niivue/niivue'
+import NiiVue, { DRAG_MODE, SHOW_RENDER } from '@niivue/niivue/webgl2'
+
+// Model weights are NIfTI files holding little-endian float64 data
+async function loadFloat64(url) {
+  const response = await fetch(url)
+  if (!response.ok) throw new Error(`${url}: ${response.status}`)
+  let buffer = await response.arrayBuffer()
+  // some servers send .gz with Content-Encoding: gzip, so the browser has already inflated it
+  if (new DataView(buffer).getUint16(0) === 0x1f8b) {
+    const inflated = new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))
+    buffer = await new Response(inflated).arrayBuffer()
+  }
+  const voxOffset = new DataView(buffer).getFloat32(108, true)
+  return new Float64Array(buffer, voxOffset)
+}
+
 async function main() {
   function meanOmitNaN(values) {
     // e.g. let mn = meanOmitNaN([NaN,2, 3])
@@ -12,9 +27,27 @@ async function main() {
     return sum/n
   } // meanOmitNaN()
   async function addVolumeFromFiles(f) {
-      await nv1.loadFromFile(f[0])
-      nv1.setColormap(nv1.volumes[3].id, 'red')
-      lesionSlider.oninput()
+      openBtn.disabled = predictBtn.disabled = true
+      try {
+        const lesion = await nv1.addVolume({ url: f[0], colormap: 'red' })
+        // lesion and mask voxels are paired by index, so the grids must be identical
+        const isAligned = isSameGrid(lesion, nv1.volumes[2])
+        // drop the previous lesion, or the new one if it is rejected
+        await nv1.removeVolume(isAligned ? 3 : 4)
+        if (!isAligned) window.alert('Lesion not loaded: it must precisely match the mask dimensions and orientation')
+        lesionSlider.oninput()
+      } catch (err) {
+        window.alert(`Lesion not loaded: ${err.message}`)
+      } finally {
+        openBtn.disabled = predictBtn.disabled = false
+      }
+  }
+  function isSameGrid(a, b) {
+    const grid = ({ hdr }) => [...hdr.dims.slice(1, 4), ...hdr.affine.flat()]
+    const expected = grid(b)
+    // img.length also rejects 4D and RGB images
+    return a.img.length === b.img.length &&
+      grid(a).every((v, i) => Math.abs(v - expected[i]) < 0.01)
   }
   function norm0to1(val, mn, mx) {
     // return clamped/normalized 0..1, linearly interpolated min..max
@@ -108,7 +141,7 @@ async function main() {
       prediction += bias_i
       prediction_sum += prediction
     }
-    const prediction_mean = prediction_sum / models.length
+    const prediction_mean = prediction_sum / models_noCoC.length
     const chronZ = prediction_mean * (30.1222097637568 + 1.20431863031291) - 1.20431863031291
     // calculate chronic CoC that can be interpreted by the user
     const chronCoC = chronZ * 0.0216 + 0.00803
@@ -229,7 +262,6 @@ async function main() {
     input.style.display = 'none'
     input.type = 'file'
     document.body.appendChild(input)
-    await nv1.removeVolume(nv1.volumes[3])
     input.onchange = async function (event) {
       await addVolumeFromFiles(event.target.files)
       
@@ -251,28 +283,33 @@ async function main() {
       window.alert(str)
     } 
   }
-  function handleLocationChange(data) {
-    document.getElementById("intensity").innerHTML = data.string
-  }
   const defaults = {
-    backColor: [0.4, 0.4, 0.4, 1],
-    show3Dcrosshair: true,
-    onLocationChange: handleLocationChange,
-    dragAndDropEnabled: false,
+    backgroundColor: [0.4, 0.4, 0.4, 1],
+    isDragDropEnabled: false,
+    secondaryDragMode: DRAG_MODE.pan,
+    azimuth: 245,
+    elevation: 15,
+    showRender: SHOW_RENDER.ALWAYS,
+    isYoked3DTo2DZoom: true,
+    crosshairGap: 11,
+    volumeIsNearestInterpolation: true,
   }
   maskSlider.oninput = function () {
-    nv1.setOpacity(1, 0.1 * this.value /255)
-    nv1.setOpacity(2, this.value /255)
+    nv1.setVolume(1, { opacity: 0.1 * this.value / 255 })
+    nv1.setVolume(2, { opacity: this.value / 255 })
   }
   lesionSlider.oninput = function () {
-    nv1.setOpacity(3, this.value /255)
+    nv1.setVolume(3, { opacity: this.value / 255 })
   }
-  const nv1 = new Niivue(defaults)
-  nv1.attachToCanvas(gl1)
-  const pca_coeff = (await nv1.loadFromUrl('./pca_values_coeff.nii.gz')).img
-  const pca_mu = (await nv1.loadFromUrl('./pca_values_mu.nii.gz')).img
+  const nv1 = new NiiVue(defaults)
+  nv1.addEventListener('locationChange', (event) => {
+    document.getElementById("intensity").textContent = event.detail.string
+  })
+  await nv1.attachToCanvas(gl1)
+  const pca_coeff = await loadFloat64('./pca_values_coeff.nii.gz')
+  const pca_mu = await loadFloat64('./pca_values_mu.nii.gz')
   async function loadRBFmodel(fnm) {
-      const rbf = (await nv1.loadFromUrl(fnm)).img
+      const rbf = await loadFloat64(fnm)
       let v = 0
       const nModels = rbf[v++]
       const fmodels = []
@@ -293,15 +330,9 @@ async function main() {
       return fmodels
   }
   const models = await loadRBFmodel('./models_5x10_diff.nii.gz')
-  const pca_coeff_noCoC = (await nv1.loadFromUrl('./pca_noCoC_coeff.nii.gz')).img
-  const pca_mu_noCoC = (await nv1.loadFromUrl('./pca_noCoC_mu.nii.gz')).img
+  const pca_coeff_noCoC = await loadFloat64('./pca_noCoC_coeff.nii.gz')
+  const pca_mu_noCoC = await loadFloat64('./pca_noCoC_mu.nii.gz')
   const models_noCoC = await loadRBFmodel('./models_noCoC.nii.gz')
-  nv1.opts.dragMode = nv1.dragModes.pan
-  nv1.setRenderAzimuthElevation(245, 15)
-  nv1.opts.multiplanarForceRender = true
-  nv1.opts.yoke3Dto2DZoom = true
-  nv1.opts.crosshairGap = 11
-  nv1.setInterpolation(true)
   await nv1.loadVolumes([
     { url: './betsct1_unsmooth.nii.gz' },
     {url: './mask_noCoC.nii.gz', colormap: "green"},
@@ -310,6 +341,8 @@ async function main() {
   ])
   maskSlider.oninput()
   lesionSlider.oninput()
+  // enabled last: loadVolumes would replace a lesion opened during startup
+  openBtn.disabled = predictBtn.disabled = false
 }
 
-main()
+main().catch((err) => window.alert(`Unable to start: ${err.message}`))
